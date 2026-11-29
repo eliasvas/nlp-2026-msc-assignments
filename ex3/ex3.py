@@ -23,10 +23,35 @@ x, y = movies.data, movies.target
 import numpy as np
 from collections import Counter
 import re
-
 import matplotlib.pyplot as plt
-
 from sklearn.metrics import average_precision_score
+
+## NOTE: Even though we use the PyTorch module, we import it with the name 'torch', which was the original name.
+import torch # torch provides basic functions, from setting a random seed (for reproducibility) to creating tensors.
+import torch.nn as nn # torch.nn allows us to create a neural network.
+import torch.nn.functional as F # nn.functional give us access to the activation and loss functions.
+from torch.optim import Adam # optim contains many optimizers. Here, we're using SGD, stochastic gradient descent, specifically Adam.
+
+# Set the device to GPU if available, otherwise CPU
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(device)
+
+class MLP_tf(nn.Module):
+  def __init__(self, k, hidden1=512, hidden2=256, num_classes=2):
+    super(MLP_tf, self).__init__()
+    self.dense1 = nn.Linear(k, hidden1)
+    self.dense2 = nn.Linear(hidden1, hidden2)
+    self.dense3 = nn.Linear(hidden2, num_classes)
+    self.dropout = nn.Dropout(0.5)
+
+  def forward(self, input):
+    d1 = F.relu(self.dense1(input))
+    drop1 = self.dropout(d1)
+    d2 = F.relu(self.dense2(drop1))
+    drop2 = self.dropout(d2)
+    logits = self.dense3(drop2)
+    return logits
+
 
 # yes this isnt the best solution..
 STOPWORDS = set("""
@@ -67,6 +92,8 @@ def compute_tf(vocab, vword_to_idx, doc):
 
   return new_tf
 
+
+
 def calc_tf_all(docs, vocab, vword_to_idx, k=7):
   tf = np.array([compute_tf(vocab, vword_to_idx, d) for d in docs])
   sum_tfs = tf.sum(axis=0)
@@ -75,6 +102,25 @@ def calc_tf_all(docs, vocab, vword_to_idx, k=7):
   sel_idx = {w_: i for i, w_ in enumerate(sel_vocab)}
   return tf[:, sel], sel_vocab, sel_idx
 
+
+def train_mlp(X, y, k, epochs=100, lr=0.001, lambda_reg = 0.01):
+  model = MLP_tf(k).to(device)
+
+  X = torch.tensor(X, dtype=torch.float32).to(device)
+  y = torch.tensor(y, dtype=torch.long).to(device)
+
+  criterion = nn.CrossEntropyLoss()
+  optimizer = Adam(model.parameters(), lr=lr, weight_decay=lambda_reg)
+
+  for epoch in range(epochs):
+    model.train()
+    optimizer.zero_grad()
+    logits = model(X)
+    loss = criterion(logits, y)
+    loss.backward()
+    optimizer.step()
+
+  return model
 
 def train_logistic(X, y, epochs=1000, lr=0.1, lambda_reg = 0.01):
   w = np.zeros(X.shape[1])
@@ -93,14 +139,19 @@ def train_logistic(X, y, epochs=1000, lr=0.1, lambda_reg = 0.01):
     b -= lr * db
   return w, b
 
-def classify_mlp(X, w, b):
-  pred = sigmoid(np.dot(X, w) + b)
-  pred_labels = (pred >= 0.5).astype(int)
-  return pred_labels
+def classify_mlp(X, model):
+  model.eval()
+  X = torch.tensor(X, dtype=torch.float32).to(device)
 
-def evaluate_mlp(X, y, w, b):
-  pred_labels = classify_logistic(X,w,b)
-  return np.mean(pred_labels == y)
+  with torch.no_grad():
+    logits = model(X)
+    predictions = torch.argmax(logits, dim=1)
+
+  return predictions.cpu().numpy()
+
+def evaluate_mlp(X, y, model):
+    pred_labels = classify_mlp(X, model)
+    return np.mean(pred_labels == y)
 
 def classify_logistic(X, w, b):
   pred = sigmoid(np.dot(X, w) + b)
@@ -167,7 +218,7 @@ vocab = sorted(set(
 vword_to_idx = {w:idx for idx, w in enumerate(vocab)}
 
 # train logistic
-best_k, best_lambda_reg, best_acc = 0, 0, 0
+best_k_logistic, best_reg_logistic, best_acc_logistic = 0, 0, 0
 for k in [10, 50, 200, 500]:
   X_train, vocab_k, idx_k = calc_tf_all(x_train, vocab, vword_to_idx, k)
   X_dev  = np.array([compute_tf(vocab_k, idx_k, d) for d in x_dev])
@@ -175,31 +226,91 @@ for k in [10, 50, 200, 500]:
   for reg in [0.001, 0.01, 0.1]:
     w, b = train_logistic(X_train, y_train, epochs=100, lr=1, lambda_reg=reg)
     acc = evaluate_logistic(X_dev, y_dev, w, b)
-    if acc > best_acc:
-      best_acc = acc
-      best_k = k
-      best_lambda_reg = reg
+    if acc > best_acc_logistic:
+      best_acc_logistic = acc
+      best_k_logistic = k
+      best_reg_logistic = reg
 
-print("Logistic best k:", best_k)
-print("Logistic best lambda_reg:", best_lambda_reg)
+print("Logistic best k:", best_k_logistic)
+print("Logistic best lambda_reg:", best_reg_logistic)
 
-# Calculate the final train/test/dev sets
-X_train, best_vocab, best_idx = calc_tf_all(x_train, vocab, vword_to_idx, best_k)
-X_dev  = np.array([compute_tf(best_vocab, best_idx, d) for d in x_dev])
-X_test = np.array([compute_tf(best_vocab, best_idx, d) for d in x_test])
+
+
+# train MLP
+best_k_mlp, best_reg_mlp, best_acc_mlp = 0, 0, 0
+for k in [10, 50, 200, 500]:
+  X_train, vocab_k, idx_k = calc_tf_all(x_train, vocab, vword_to_idx, k)
+  X_dev  = np.array([compute_tf(vocab_k, idx_k, d) for d in x_dev])
+
+  for reg in [0.001, 0.01, 0.1]:
+
+    mlp_model = train_mlp(
+      X_train,
+      y_train,
+      k,
+      epochs=100,
+      lr=0.001,
+      lambda_reg=reg
+    )
+
+    acc = evaluate_mlp(X_dev, y_dev, mlp_model)
+    if acc > best_acc_mlp:
+      best_acc_mlp = acc
+      best_k_mlp = k
+      best_reg_mlp = reg
+
+print("MLP best k:", best_k_mlp)
+print("MLP best lambda_reg:", best_reg_mlp)
+
+
+
+# Logistic regression features
+X_train_log, vocab_log, idx_log = calc_tf_all(
+    x_train, vocab, vword_to_idx, best_k_logistic
+)
+X_dev_log = np.array([
+    compute_tf(vocab_log, idx_log, d) for d in x_dev
+])
+X_test_log = np.array([
+    compute_tf(vocab_log, idx_log, d) for d in x_test
+])
+
+# MLP features
+X_train_mlp, vocab_mlp, idx_mlp = calc_tf_all(
+    x_train, vocab, vword_to_idx, best_k_mlp
+)
+X_dev_mlp = np.array([
+    compute_tf(vocab_mlp, idx_mlp, d) for d in x_dev
+])
+X_test_mlp = np.array([
+    compute_tf(vocab_mlp, idx_mlp, d) for d in x_test
+])
+
+
+
+
 # Find the weight for the best lambda and k
-w, b = train_logistic(X_train, y_train, epochs=100, lr=1, lambda_reg=best_lambda_reg)
+w, b = train_logistic(X_train_log, y_train, epochs=100, lr=1, lambda_reg=best_reg_logistic)
+mlp_model = train_mlp(
+  X_train_mlp,
+  y_train,
+  best_k_mlp,
+  epochs=100,
+  lr=0.001,
+  lambda_reg=reg
+)
 
-
-for set_name, my_set, my_y in [
-    ("train", X_train, y_train),
-    ("dev", X_dev, y_dev),
-    ("test", X_test, y_test),
+for set_name, X_log, X_mlp, my_y in [
+    ("train", X_train_log, X_train_mlp, y_train),
+    ("dev", X_dev_log, X_dev_mlp, y_dev),
+    ("test", X_test_log, X_test_mlp, y_test),
 ]:
   metrics = []
   for cls in [0,1]:
-    for cidx, my_classify in enumerate([classify_logistic, classify_majority, classify_mlp]):
-      predictions = my_classify(my_set, w, b)
+    predictions_logistic = classify_logistic(X_log, w, b)
+    predictions_majority = classify_majority(X_log, w, b)
+    predictions_mlp = classify_mlp(X_mlp, mlp_model)
+    for cidx, predictions in enumerate([predictions_logistic, predictions_majority, predictions_mlp]):
       tp = np.sum((predictions == cls) & (my_y == cls))
       fp = np.sum((predictions == cls) & (my_y != cls))
       fn = np.sum((predictions != cls) & (my_y == cls))
@@ -218,7 +329,7 @@ for set_name, my_set, my_y in [
       m = Quality_Metrics(precision, recall, acc, f1, pr_auc)
       metrics.append(
           ['+' if cls == 1 else '-',
-          'majority' if 'majority' in my_classify.__name__ else 'logistic' if 'logistic' in my_classify.__name__ else 'mlp', m]
+          'logistic' if cidx == 0 else 'majority' if cidx == 1 else 'mlp', m]
       )
 
   total = 7*12
@@ -229,7 +340,7 @@ for set_name, my_set, my_y in [
   avgs = [Quality_Metrics(0,0,0,0,0), Quality_Metrics(0,0,0,0,0), Quality_Metrics(0,0,0,0,0)]
   for metric in metrics:
     m = metric[2]
-    avgs[0 if metric[1] == 'majority' else 1] += m
+    avgs[0 if metric[1] == 'majority' else 1 if metric[1] == 'logistic' else 2] += m
     print(f"{metric[0]:>12}{metric[1]:>12}{m.accuracy:>12.2f}{m.precision:>12.2f}{m.recall:>12.2f}{m.f1:>12.2f}{m.pr_auc:>12.2f}")
   for idx, avg in enumerate(avgs):
     avg /= 2 # 1 for (+) 1 for (-) for each classifier
@@ -248,29 +359,54 @@ majority_train = []
 majority_dev = []
 
 percentages = [0.1, 0.3, 0.7, 1]
+
 for percentage in percentages:
-  X_subset = X_train[:int(percentage * len(X_train))]
-  y_subset = y_train[:int(percentage * len(y_train))]
-  w, b = train_logistic(X_subset, y_subset, epochs=100, lr=1, lambda_reg=best_lambda_reg)
 
-  # mlp
-  train_pred = classify_mlp(X_subset, w, b)
-  dev_pred = classify_mlp(X_dev, w, b)
-  mlp_train.append(calc_macro_f1(y_subset, train_pred))
-  mlp_dev.append(calc_macro_f1(y_dev, dev_pred))
+    # Logistic regression subset
+    n = int(percentage * len(X_train_log))
+    X_subset_log = X_train_log[:n]
+    y_subset = y_train[:n]
 
-  # logistic
-  train_pred = classify_logistic(X_subset, w, b)
-  dev_pred = classify_logistic(X_dev, w, b)
-  logistic_train.append(calc_macro_f1(y_subset, train_pred))
-  logistic_dev.append(calc_macro_f1(y_dev, dev_pred))
+    # MLP subset
+    X_subset_mlp = X_train_mlp[:n]
 
-  # majority
-  majority = np.bincount(y_subset).argmax()
-  train_pred = np.full(len(y_subset), majority)
-  dev_pred = np.full(len(y_dev), majority)
-  majority_train.append(calc_macro_f1(y_subset, train_pred))
-  majority_dev.append(calc_macro_f1(y_dev, dev_pred))
+    # Train MLP
+    mlp_model_subset = train_mlp(
+        X_subset_mlp,
+        y_subset,
+        best_k_mlp,
+        epochs=100,
+        lr=0.001,
+        lambda_reg=best_reg_mlp
+    )
+
+    # Train logistic regression
+    w_subset, b_subset = train_logistic(
+        X_subset_log,
+        y_subset,
+        epochs=100,
+        lr=1,
+        lambda_reg=best_reg_logistic
+    )
+
+    # MLP
+    train_pred = classify_mlp(X_subset_mlp, mlp_model_subset)
+    dev_pred = classify_mlp(X_dev_mlp, mlp_model_subset)
+    mlp_train.append(calc_macro_f1(y_subset, train_pred))
+    mlp_dev.append(calc_macro_f1(y_dev, dev_pred))
+
+    # Logistic
+    train_pred = classify_logistic(X_subset_log, w_subset, b_subset)
+    dev_pred = classify_logistic(X_dev_log, w_subset, b_subset)
+    logistic_train.append(calc_macro_f1(y_subset, train_pred))
+    logistic_dev.append(calc_macro_f1(y_dev, dev_pred))
+
+    # Majority
+    majority = np.bincount(y_subset).argmax()
+    train_pred = np.full(len(y_subset), majority)
+    dev_pred = np.full(len(y_dev), majority)
+    majority_train.append(calc_macro_f1(y_subset, train_pred))
+    majority_dev.append(calc_macro_f1(y_dev, dev_pred))
 
 
 # mlp plot

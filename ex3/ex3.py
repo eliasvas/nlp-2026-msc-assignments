@@ -51,18 +51,16 @@ def tokenize(doc):
     w for w in re.findall(r"[a-z']+", doc.lower())
     if w not in STOPWORDS
   ]
-
+STOPWORDS -= {'no', 'not'}
 
 
 
 class MLP_tf(nn.Module):
-  def __init__(self, k, hidden1=64, hidden2=32, num_classes=2, dropout=0.3):
+  def __init__(self, k, hidden1=16, hidden2=8, num_classes=2, dropout=0.3):
     super(MLP_tf, self).__init__()
-
     self.dense1 = nn.Linear(k, hidden1)
     self.dense2 = nn.Linear(hidden1, hidden2)
     self.dense3 = nn.Linear(hidden2, num_classes)
-
     self.dropout = nn.Dropout(dropout)
 
   def forward(self, input):
@@ -85,11 +83,7 @@ x_train, y_train = x[:n_train], y[:n_train]
 x_dev, y_dev = x[n_train:n_train+n_dev], y[n_train:n_train+n_dev]
 x_test, y_test   = x[n_train+n_dev:N_Doc], y[n_train+n_dev:N_Doc]
 
-
-
-def sigmoid(z):
-    return 1 / (1 + np.exp(-z))
-
+# Term-Frequency/Vocab calculation
 def compute_tf(vocab, vword_to_idx, doc):
   new_tf = np.zeros(len(vocab))
   words = tokenize(doc)
@@ -99,9 +93,6 @@ def compute_tf(vocab, vword_to_idx, doc):
       new_tf[j] += 1
 
   return new_tf
-
-
-
 def calc_tf_all(docs, vocab, vword_to_idx, k=7):
   tf = np.array([compute_tf(vocab, vword_to_idx, d) for d in docs])
   sum_tfs = tf.sum(axis=0)
@@ -111,69 +102,77 @@ def calc_tf_all(docs, vocab, vword_to_idx, k=7):
   return tf[:, sel], sel_vocab, sel_idx
 
 
-def train_mlp(X, y, k, epochs=100, lr=0.1, lambda_reg = 0.01, dropout = 0.3):
-  model = MLP_tf(k, dropout=dropout).to(device)
 
-  X = torch.tensor(X, dtype=torch.float32).to(device)
-  y = torch.tensor(y, dtype=torch.long).to(device)
-
-  criterion = nn.CrossEntropyLoss()
-  optimizer = Adam(model.parameters(), lr=lr, weight_decay=lambda_reg)
-
-  for epoch in range(epochs):
-    model.train()
-    optimizer.zero_grad()
-    logits = model(X)
-    loss = criterion(logits, y)
-    loss.backward()
-    optimizer.step()
-
-  return model
-
+# Logistic classifier Training/classification
+def sigmoid(z):
+    return 1 / (1 + np.exp(-z))
 def train_logistic(X, y, epochs=1000, lr=0.1, lambda_reg = 0.01):
   w = np.zeros(X.shape[1])
   b = 0.0
   for epoch in range(epochs):
     z = np.dot(X, w) + b
     predictions = sigmoid(z)
-
     dw = np.dot(X.T, (predictions - y)) / X.shape[0]
     # regualrize
     dw += (lambda_reg / X.shape[0]) * w
-
     db = np.mean(predictions - y)
-
     w -= lr * dw
     b -= lr * db
   return w, b
-
-def classify_mlp(X, model):
-  model.eval()
-  X = torch.tensor(X, dtype=torch.float32).to(device)
-
-  with torch.no_grad():
-    logits = model(X)
-    predictions = torch.argmax(logits, dim=1)
-
-  return predictions.cpu().numpy()
-
-def evaluate_mlp(X, y, model):
-    pred_labels = classify_mlp(X, model)
-    return np.mean(pred_labels == y)
-
 def classify_logistic(X, w, b):
   pred = sigmoid(np.dot(X, w) + b)
   pred_labels = (pred >= 0.5).astype(int)
   return pred_labels
-
 def evaluate_logistic(X, y, w, b):
   pred_labels = classify_logistic(X,w,b)
   return np.mean(pred_labels == y)
 
+
+# MLP classifier Training/classification
+def train_mlp(X, y, k, epochs=100, lr=0.001, lambda_reg=0.01, dropout=0.3, X_dev=None, y_dev=None, history=None):
+  model = MLP_tf(k, dropout=dropout).to(device)
+  X = torch.tensor(X, dtype=torch.float32).to(device)
+  y = torch.tensor(y, dtype=torch.long).to(device)
+  if history is not None:
+    X_dev = torch.tensor(X_dev, dtype=torch.float32).to(device)
+    y_dev = torch.tensor(y_dev, dtype=torch.long).to(device)
+  criterion = nn.CrossEntropyLoss()
+  optimizer = Adam(model.parameters(), lr=lr, weight_decay=lambda_reg)
+
+  for epoch in range(epochs):
+    model.train()
+    optimizer.zero_grad()
+    loss = criterion(model(X), y)
+    loss.backward()
+    optimizer.step()
+
+    if history is not None:
+      model.eval()
+      with torch.no_grad():
+        history["train"].append(criterion(model(X), y).item())
+        history["dev"].append(criterion(model(X_dev), y_dev).item())
+
+  return model
+
+def classify_mlp(X, model):
+  model.eval()
+  X = torch.tensor(X, dtype=torch.float32).to(device)
+  with torch.no_grad():
+    logits = model(X)
+    predictions = torch.argmax(logits, dim=1)
+  return predictions.cpu().numpy()
+def evaluate_mlp(X, y, model):
+    pred_labels = classify_mlp(X, model)
+    return np.mean(pred_labels == y)
+
+
+#  Majority classification
 def classify_majority(X, w, b):
     majority = np.bincount(y_train).argmax()
     return np.full(X.shape[0], majority)
 
+
+# Metrics
 def calc_macro_f1(y_true, y_pred):
   f1_scores = []
   for cls in [0,1]:
@@ -232,7 +231,7 @@ for k in [10, 50, 200, 500]:
   X_dev  = np.array([compute_tf(vocab_k, idx_k, d) for d in x_dev])
 
   for reg in [0.001, 0.01, 0.1, 1, 10]:
-    w, b = train_logistic(X_train, y_train, epochs=100, lr=1, lambda_reg=reg)
+    w, b = train_logistic(X_train, y_train, epochs=100,lambda_reg=reg)
     acc = evaluate_logistic(X_dev, y_dev, w, b)
     if acc > best_acc_logistic:
       best_acc_logistic = acc
@@ -257,7 +256,6 @@ for k in [10, 50, 200, 500]:
         y_train,
         k,
         epochs=100,
-        lr=0.1,
         lambda_reg=reg,
         dropout = dropout
       )
@@ -300,14 +298,13 @@ X_test_mlp = np.array([
 
 
 
-# Find the weight for the best lambda and k
-w, b = train_logistic(X_train_log, y_train, epochs=100, lr=1, lambda_reg=best_reg_logistic)
+# Train one final time for the correct hyperparameters
+w, b = train_logistic(X_train_log, y_train, epochs=100, lambda_reg=best_reg_logistic)
 mlp_model = train_mlp(
   X_train_mlp,
   y_train,
   best_k_mlp,
   epochs=100,
-  lr=0.1,
   lambda_reg=best_reg_mlp,
   dropout=best_dropout
 )
@@ -387,7 +384,6 @@ for percentage in percentages:
     y_subset,
     best_k_mlp,
     epochs=100,
-    lr=0.001,
     lambda_reg=best_reg_mlp,
     dropout=best_dropout
   )
@@ -397,7 +393,6 @@ for percentage in percentages:
     X_subset_log,
     y_subset,
     epochs=100,
-    lr=1,
     lambda_reg=best_reg_logistic
   )
 
@@ -461,21 +456,31 @@ plt.grid()
 plt.show()
 
 
-
-
-
-
+# Plot loss based on epochs
+history = {"train": [], "dev": []}
+train_mlp(X_train_mlp, y_train, best_k_mlp, epochs=100, lambda_reg=best_reg_mlp, dropout=best_dropout, X_dev=X_dev_mlp, y_dev=y_dev, history=history)
+epochs = range(1, len(history["train"]) + 1)
+best_epoch = np.argmin(history["dev"]) + 1
+plt.figure(figsize=(7, 5))
+plt.plot(epochs, history["train"], label="Training")
+plt.plot(epochs, history["dev"], label="Development")
+plt.axvline(best_epoch, color="gray", linestyle=":", label=f"Best epoch ({best_epoch})")
+plt.title("MLP loss curves")
+plt.xlabel("Epoch")
+plt.ylabel("Cross-entropy loss")
+plt.legend()
+plt.grid()
+plt.show()
 
 
 # Dataset stats plotting
-
 labels = ["Training", "Development", "Test"]
 counts = [1000, 500, 500]
 percentages = [50, 25, 25]
 fig, ax = plt.subplots(figsize=(8, 5))
 bars = ax.bar(
   labels, counts,
-  color=["#4C78A8", "#72B7B2", "#F2CF5B"],
+  color=["#4C68A8", "#52B5A2", "#F2AF5A"],
   width=0.6
 )
 for bar, count, percentage in zip(bars, counts, percentages):
@@ -499,19 +504,18 @@ print("Development documents:", len(x_dev))
 print("Test documents:", len(x_test))
 
 
-
 """
-> Dataset: I used the cornell review polarity dataset that has binary classifiaction of film reviews.
-  As can be seen the graphs are the same as for the accompanying lab's. We have two classes (+) and (-)
-  with 1000 documents for each and similar word distributions for each class.
-> On how this whole thing works:
-  1.) We preprocess the reviews to remove common stopwords - for speed and so that we don't choose them for the vocab.
-  2.) For vocabulary calculation initially we just get every word in the documents (we will chop this up with k)
-  3.) Now we have to train with X_train and evaluate on X_dev so that we can tune the hyperparameters (lamda_reg and k).
-  4.) For every hyperparameter combination we train using logistic regression (sigmoid) with regularization (helped a lot).
-  5.) After training we evaluate on the development set and compute/store the combination k+lambda_reg that gives the best accuracy.
-  6.) Now we have the best possible combination so we train once more with the optimal hyperparameters to learn the final weights / bias.
-  7.) With this classifier and using a dumb majority classifier for comparison, we compute the quality metrics (prec,recall,f1,pr_auc) for all the three sets.
-  8.) We do a textual representation for each classifier/class in each training set and then compute also the macro (averaged) results per classifier/class.
-  9.) Finally we calculate the learning curves by using every increasing slices of the training set, and we plot the dev and train sets for both classifiers.
+> Dataset: The Cornell review polarity dataset (film reviews), with two classes, (+) and (-),
+  of 1000 documents each. We split it into 50% train, 25% dev and 25% test.
+> On the MLP development:
+  1.) We lowercase and tokenize the reviews and remove common stopwords.
+  2.) We build the vocabulary from the training set only and keep its k most frequent words.
+  3.) Each document becomes a vector of size k, counting how many times each of these words appears in it.
+  4.) The network (based on the lab code) has two hidden layers of 16 and 8 neurons, each with ReLU activation and dropout, and an output layer with two neurons, one for each class.
+  5.) We train it on the training set for 100 epochs using Adam (lr=0.001) and cross-entropy loss, which does softmax, and then we do dropout and weight decay.
+  6.) We try different combinations of k, lambda_reg and dropout, and keep the one best suited to the devset
+  7.) With this combination we train once more. The predicted class is the one with the highest output.
+  8.) We compute accuracy, precision, recall, f1 and pr_auc for each classifier and class as for the previous assignment.
+  9.) We plot the learning curves, i.e. train and dev macro_f1 for increasing slices of the training set.
+  10.) Finally we plot the train and dev loss per epoch and mark the epoch with the lowest dev loss.
 """

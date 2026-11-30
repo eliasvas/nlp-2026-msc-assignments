@@ -9,17 +9,22 @@
 %pip install umap-learn --quiet
 %pip install wget --quiet
 
-
 import wget
-url = "http://www.cs.cornell.edu/people/pabo/movie-review-data/review_polarity.tar.gz"
-filename = wget.download(url)
-#print(filename)
-!tar xzf review_polarity.tar.gz
+import tarfile
+import numpy as np
 from sklearn.datasets import load_files
-movies = load_files(container_path="txt_sentoken", encoding="utf-8")
+url = "https://www.cs.cornell.edu/people/pabo/movie-review-data/review_polarity.tar.gz"
+filename = wget.download(url)
+with tarfile.open(filename, "r:gz") as tar:
+    tar.extractall()
+movies = load_files(container_path="txt_sentoken",encoding="utf-8")
 x, y = movies.data, movies.target
+N_Doc = len(y)
 
-# The above part is taken straight from the lab..
+print("N_Doc:", N_Doc)
+print("Class distribution:", movies.target_names)
+print("Counts:", np.bincount(y))
+
 import numpy as np
 from collections import Counter
 import re
@@ -36,48 +41,51 @@ from torch.optim import Adam # optim contains many optimizers. Here, we're using
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(device)
 
+# Tokenization
+import nltk
+from nltk.corpus import stopwords
+nltk.download('stopwords')
+STOPWORDS = set(stopwords.words('english'))
+def tokenize(doc):
+  return [
+    w for w in re.findall(r"[a-z']+", doc.lower())
+    if w not in STOPWORDS
+  ]
+
+
+
+
 class MLP_tf(nn.Module):
-  def __init__(self, k, hidden1=512, hidden2=256, num_classes=2):
+  def __init__(self, k, hidden1=64, hidden2=32, num_classes=2, dropout=0.3):
     super(MLP_tf, self).__init__()
+
     self.dense1 = nn.Linear(k, hidden1)
     self.dense2 = nn.Linear(hidden1, hidden2)
     self.dense3 = nn.Linear(hidden2, num_classes)
-    self.dropout = nn.Dropout(0.5)
+
+    self.dropout = nn.Dropout(dropout)
 
   def forward(self, input):
     d1 = F.relu(self.dense1(input))
-    drop1 = self.dropout(d1)
-    d2 = F.relu(self.dense2(drop1))
-    drop2 = self.dropout(d2)
-    logits = self.dense3(drop2)
-    return logits
+    d1 = self.dropout(d1)
+
+    d2 = F.relu(self.dense2(d1))
+    d2 = self.dropout(d2)
+
+    return self.dense3(d2)
 
 
-# yes this isnt the best solution..
-STOPWORDS = set("""
-the is a an and or but
-this that these those
-i you he she it we they
-my your his her our their
-to of in on at for with
-as by from about
-was were am are be been
-have has had do does did
-very just so too
-""".split())
-
+# Dataset split to train/dev/test
 set_splits = [0.5, 0.25, 0.25]
-N_Doc = 1000
 y = np.asarray(y)
-
+N_Doc = len(y)
 n_train = int(N_Doc * set_splits[0])
 n_dev = int(N_Doc * set_splits[1])
 x_train, y_train = x[:n_train], y[:n_train]
 x_dev, y_dev = x[n_train:n_train+n_dev], y[n_train:n_train+n_dev]
 x_test, y_test   = x[n_train+n_dev:N_Doc], y[n_train+n_dev:N_Doc]
 
-def tokenize(doc):
-    return re.findall(r"[a-z']+", doc.lower())
+
 
 def sigmoid(z):
     return 1 / (1 + np.exp(-z))
@@ -103,8 +111,8 @@ def calc_tf_all(docs, vocab, vword_to_idx, k=7):
   return tf[:, sel], sel_vocab, sel_idx
 
 
-def train_mlp(X, y, k, epochs=100, lr=0.001, lambda_reg = 0.01):
-  model = MLP_tf(k).to(device)
+def train_mlp(X, y, k, epochs=100, lr=0.1, lambda_reg = 0.01, dropout = 0.3):
+  model = MLP_tf(k, dropout=dropout).to(device)
 
   X = torch.tensor(X, dtype=torch.float32).to(device)
   y = torch.tensor(y, dtype=torch.long).to(device)
@@ -223,7 +231,7 @@ for k in [10, 50, 200, 500]:
   X_train, vocab_k, idx_k = calc_tf_all(x_train, vocab, vword_to_idx, k)
   X_dev  = np.array([compute_tf(vocab_k, idx_k, d) for d in x_dev])
 
-  for reg in [0.001, 0.01, 0.1]:
+  for reg in [0.001, 0.01, 0.1, 1, 10]:
     w, b = train_logistic(X_train, y_train, epochs=100, lr=1, lambda_reg=reg)
     acc = evaluate_logistic(X_dev, y_dev, w, b)
     if acc > best_acc_logistic:
@@ -237,34 +245,37 @@ print("Logistic best lambda_reg:", best_reg_logistic)
 
 
 # train MLP
-best_k_mlp, best_reg_mlp, best_acc_mlp = 0, 0, 0
+best_k_mlp, best_reg_mlp, best_acc_mlp, best_dropout = 0, 0, 0, 0
 for k in [10, 50, 200, 500]:
   X_train, vocab_k, idx_k = calc_tf_all(x_train, vocab, vword_to_idx, k)
   X_dev  = np.array([compute_tf(vocab_k, idx_k, d) for d in x_dev])
 
-  for reg in [0.001, 0.01, 0.1]:
+  for reg in [0.001, 0.01, 0.1, 1, 10]:
+    for dropout in [0.0, 0.3, 0.5]:
+      mlp_model = train_mlp(
+        X_train,
+        y_train,
+        k,
+        epochs=100,
+        lr=0.1,
+        lambda_reg=reg,
+        dropout = dropout
+      )
 
-    mlp_model = train_mlp(
-      X_train,
-      y_train,
-      k,
-      epochs=100,
-      lr=0.001,
-      lambda_reg=reg
-    )
-
-    acc = evaluate_mlp(X_dev, y_dev, mlp_model)
-    if acc > best_acc_mlp:
-      best_acc_mlp = acc
-      best_k_mlp = k
-      best_reg_mlp = reg
+      acc = evaluate_mlp(X_dev, y_dev, mlp_model)
+      if acc > best_acc_mlp:
+        best_acc_mlp = acc
+        best_k_mlp = k
+        best_reg_mlp = reg
+        best_dropout = dropout
 
 print("MLP best k:", best_k_mlp)
 print("MLP best lambda_reg:", best_reg_mlp)
+print("MLP best dropout:", best_dropout)
 
 
 
-# Logistic regression features
+# Logistic features
 X_train_log, vocab_log, idx_log = calc_tf_all(
     x_train, vocab, vword_to_idx, best_k_logistic
 )
@@ -296,8 +307,9 @@ mlp_model = train_mlp(
   y_train,
   best_k_mlp,
   epochs=100,
-  lr=0.001,
-  lambda_reg=reg
+  lr=0.1,
+  lambda_reg=best_reg_mlp,
+  dropout=best_dropout
 )
 
 for set_name, X_log, X_mlp, my_y in [
@@ -361,52 +373,52 @@ majority_dev = []
 percentages = [0.1, 0.3, 0.7, 1]
 
 for percentage in percentages:
+  # Logistic regression subset
+  n = int(percentage * len(X_train_log))
+  X_subset_log = X_train_log[:n]
+  y_subset = y_train[:n]
 
-    # Logistic regression subset
-    n = int(percentage * len(X_train_log))
-    X_subset_log = X_train_log[:n]
-    y_subset = y_train[:n]
+  # MLP subset
+  X_subset_mlp = X_train_mlp[:n]
 
-    # MLP subset
-    X_subset_mlp = X_train_mlp[:n]
+  # Train MLP
+  mlp_model_subset = train_mlp(
+    X_subset_mlp,
+    y_subset,
+    best_k_mlp,
+    epochs=100,
+    lr=0.001,
+    lambda_reg=best_reg_mlp,
+    dropout=best_dropout
+  )
 
-    # Train MLP
-    mlp_model_subset = train_mlp(
-        X_subset_mlp,
-        y_subset,
-        best_k_mlp,
-        epochs=100,
-        lr=0.001,
-        lambda_reg=best_reg_mlp
-    )
+  # Train logistic regression
+  w_subset, b_subset = train_logistic(
+    X_subset_log,
+    y_subset,
+    epochs=100,
+    lr=1,
+    lambda_reg=best_reg_logistic
+  )
 
-    # Train logistic regression
-    w_subset, b_subset = train_logistic(
-        X_subset_log,
-        y_subset,
-        epochs=100,
-        lr=1,
-        lambda_reg=best_reg_logistic
-    )
+  # MLP
+  train_pred = classify_mlp(X_subset_mlp, mlp_model_subset)
+  dev_pred = classify_mlp(X_dev_mlp, mlp_model_subset)
+  mlp_train.append(calc_macro_f1(y_subset, train_pred))
+  mlp_dev.append(calc_macro_f1(y_dev, dev_pred))
 
-    # MLP
-    train_pred = classify_mlp(X_subset_mlp, mlp_model_subset)
-    dev_pred = classify_mlp(X_dev_mlp, mlp_model_subset)
-    mlp_train.append(calc_macro_f1(y_subset, train_pred))
-    mlp_dev.append(calc_macro_f1(y_dev, dev_pred))
+  # Logistic
+  train_pred = classify_logistic(X_subset_log, w_subset, b_subset)
+  dev_pred = classify_logistic(X_dev_log, w_subset, b_subset)
+  logistic_train.append(calc_macro_f1(y_subset, train_pred))
+  logistic_dev.append(calc_macro_f1(y_dev, dev_pred))
 
-    # Logistic
-    train_pred = classify_logistic(X_subset_log, w_subset, b_subset)
-    dev_pred = classify_logistic(X_dev_log, w_subset, b_subset)
-    logistic_train.append(calc_macro_f1(y_subset, train_pred))
-    logistic_dev.append(calc_macro_f1(y_dev, dev_pred))
-
-    # Majority
-    majority = np.bincount(y_subset).argmax()
-    train_pred = np.full(len(y_subset), majority)
-    dev_pred = np.full(len(y_dev), majority)
-    majority_train.append(calc_macro_f1(y_subset, train_pred))
-    majority_dev.append(calc_macro_f1(y_dev, dev_pred))
+  # Majority
+  majority = np.bincount(y_subset).argmax()
+  train_pred = np.full(len(y_subset), majority)
+  dev_pred = np.full(len(y_dev), majority)
+  majority_train.append(calc_macro_f1(y_subset, train_pred))
+  majority_dev.append(calc_macro_f1(y_dev, dev_pred))
 
 
 # mlp plot
@@ -447,6 +459,45 @@ plt.ylim(0, 1)
 plt.legend()
 plt.grid()
 plt.show()
+
+
+
+
+
+
+
+
+# Dataset stats plotting
+
+labels = ["Training", "Development", "Test"]
+counts = [1000, 500, 500]
+percentages = [50, 25, 25]
+fig, ax = plt.subplots(figsize=(8, 5))
+bars = ax.bar(
+  labels, counts,
+  color=["#4C78A8", "#72B7B2", "#F2CF5B"],
+  width=0.6
+)
+for bar, count, percentage in zip(bars, counts, percentages):
+  ax.text(
+    bar.get_x() + bar.get_width()/2,
+    bar.get_height() + 20,
+    f"{count} ({percentage}%)",
+    ha="center", fontsize=11
+  )
+ax.set_title("Dataset stats",fontsize=14, fontweight="bold")
+ax.set_ylabel("Number of Documents")
+ax.set_ylim(0, 1200)
+ax.grid(axis="y", alpha=0.25)
+plt.tight_layout()
+plt.show()
+doc_lengths = [len(tokenize(doc)) for doc in x]
+print("Average document length:", np.mean(doc_lengths))
+print("Vocabulary size:", len(vocab))
+print("Training documents:", len(x_train))
+print("Development documents:", len(x_dev))
+print("Test documents:", len(x_test))
+
 
 
 """
